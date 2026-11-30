@@ -13,13 +13,6 @@ declare(strict_types=1);
 
 namespace kuiper\helper;
 
-use ArrayIterator;
-use BadMethodCallException;
-
-use function DI\create;
-
-use InvalidArgumentException;
-
 /**
  * Access array use key separated by dot(.) :.
  *
@@ -30,9 +23,14 @@ use InvalidArgumentException;
  *     ]);
  *     echo $array->get('redis.host');   // 'localhost'
  */
-final class Properties extends ArrayIterator implements PropertyResolverInterface
+/**
+ * 支持 dot 分隔的嵌套键以及 list[0] 形式的数字索引键，因此键类型为 int|string.
+ *
+ * @extends \ArrayIterator<int|string, mixed>
+ */
+final class Config extends \ArrayIterator implements ConfigInterface
 {
-    private const PLACEHOLDER_REGEXP = '#\{([^\{\}]+)\}#';
+    private const PLACEHOLDER_REGEXP = '#\{([^{}]+)}#';
 
     private function __construct()
     {
@@ -46,7 +44,7 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
 
     public function __set(string $name, mixed $value): void
     {
-        throw new BadMethodCallException('Cannot modify config');
+        throw new \BadMethodCallException('Cannot modify config');
     }
 
     public function __isset(string $name): bool
@@ -80,36 +78,123 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
         return $value ?? $default;
     }
 
+    /**
+     * {@inheritDoc}
+     */
     public function set(string $key, mixed $value): void
     {
         $this->setValue($key, $value);
     }
 
+    /**
+     * 取值规则与 PHP 的 (int)/(float)/(bool) 强制转换一致；仅当键不存在时返回 $default.
+     */
     public function getInt(string $key, int $default = 0): int
     {
-        return (int) $this->get($key, $default);
+        return self::toInteger($this->get($key, $default));
     }
 
     public function getFloat(string $key, float $default = 0.0): float
     {
-        return (float) $this->get($key, $default);
+        return self::toFloat($this->get($key, $default));
     }
 
     public function getBool(string $key, bool $default = false): bool
     {
-        return (bool) $this->get($key, $default);
+        return self::toBoolean($this->get($key, $default));
     }
 
     public function getString(string $key, string $default = ''): string
     {
-        return (string) $this->get($key, $default);
+        return self::toString($this->get($key, $default));
     }
 
     public function getNumber(string $key, float $default = 0): float
     {
-        return (float) $this->get($key, $default);
+        return self::toFloat($this->get($key, $default));
     }
 
+    /**
+     * 与 (int) 强制转换语义一致.
+     */
+    private static function toInteger(mixed $value): int
+    {
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_bool($value)) {
+            return $value ? 1 : 0;
+        }
+        if (is_float($value) || is_string($value)) {
+            return (int) $value;
+        }
+        if (is_array($value)) {
+            return [] === $value ? 0 : 1;
+        }
+
+        return null === $value ? 0 : 1;
+    }
+
+    /**
+     * 与 (float) 强制转换语义一致.
+     */
+    private static function toFloat(mixed $value): float
+    {
+        if (is_float($value)) {
+            return $value;
+        }
+        if (is_int($value) || is_string($value) || is_bool($value)) {
+            return (float) $value;
+        }
+        if (is_array($value)) {
+            return [] === $value ? 0.0 : 1.0;
+        }
+
+        return null === $value ? 0.0 : 1.0;
+    }
+
+    /**
+     * 与 (bool) 强制转换语义一致.
+     */
+    private static function toBoolean(mixed $value): bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+        if (is_int($value) || is_float($value)) {
+            return 0 !== $value;
+        }
+        if (is_string($value)) {
+            return '' !== $value && '0' !== $value;
+        }
+        if (is_array($value)) {
+            return [] !== $value;
+        }
+
+        return null !== $value;
+    }
+
+    /**
+     * 与 (string) 强制转换语义一致；数组和不可字符串化的对象没有字符串形式，返回空串.
+     */
+    private static function toString(mixed $value): string
+    {
+        if (is_string($value)) {
+            return $value;
+        }
+        if (is_int($value) || is_float($value) || is_bool($value)) {
+            return (string) $value;
+        }
+        if ($value instanceof \Stringable) {
+            return $value->__toString();
+        }
+
+        return '';
+    }
+
+    /**
+     * @return array{0: string|int, 1: string|null}
+     */
     private function parseKey(string $key): array
     {
         $pos = strpos($key, '.');
@@ -117,11 +202,11 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
         if (false === $pos && false === $posBracket) {
             return [$key, null];
         }
-        if (false === $pos || (false !== $posBracket && $posBracket < $pos)) {
+        if (false !== $posBracket && (false === $pos || $posBracket < $pos)) {
             if (0 === $posBracket) {
                 $posRight = strpos($key, ']');
                 if (false === $posRight) {
-                    throw new InvalidArgumentException("invalid key $key");
+                    throw new \InvalidArgumentException("invalid key $key");
                 }
                 $current = (int) substr($key, 1, $posRight - 1);
                 $rest = substr($key, $posRight + 1);
@@ -133,6 +218,8 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
                 $rest = substr($key, $posBracket);
             }
         } else {
+            // 走到这里说明 $pos 一定不是 false（否则前面 bracket 分支已命中），
+            // 静态分析可以证明该 else 分支不可达
             $current = substr($key, 0, $pos);
             $rest = substr($key, $pos + 1);
         }
@@ -168,12 +255,45 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
         if (!isset($this[$current]) || !$this[$current] instanceof self) {
             $this[$current] = self::create();
         }
+        // 赋值后 $this[$current] 一定是 self（原来不存在或不为 self 时已被覆盖），
+        // 再次 instanceof 检查是不可达分支，直接调用即可
         $this[$current]->setValue($rest, $value, $prefix.(is_int($current) ? "[$current]" : $current.'.'));
     }
 
-    public function merge(array $configArray, bool $append = true): void
+    /**
+     * {@inheritDoc}
+     *
+     * @param array<mixed> $other
+     */
+    public function replace(array $other): void
     {
-        foreach ($configArray as $key => $value) {
+        foreach ($other as $key => $value) {
+            if (!isset($value)) {
+                if (isset($this[$key])) {
+                    unset($this[$key]);
+                }
+                continue;
+            }
+            if (!is_array($value)
+                || !isset($this[$key])
+                || !$this[$key] instanceof self
+                || $this->isIndexBasedArray($value)
+            ) {
+                $this[$key] = $this->createItem($value);
+            } else {
+                $this[$key]->replace($value);
+            }
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @param array<mixed> $other
+     */
+    public function merge(array $other): void
+    {
+        foreach ($other as $key => $value) {
             if (!isset($value)) {
                 if (isset($this[$key])) {
                     unset($this[$key]);
@@ -183,30 +303,34 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
             if (!is_array($value) || !isset($this[$key]) || !$this[$key] instanceof self) {
                 $this[$key] = $this->createItem($value);
             } elseif ($this->isIndexBasedArray($value)) {
-                if ($append) {
-                    foreach ($value as $item) {
-                        $this[$key]->append($this->createItem($item));
-                    }
-                } else {
-                    $this[$key] = $this->createItem($value);
+                foreach ($value as $item) {
+                    $this[$key]->append($this->createItem($item));
                 }
             } else {
-                $this[$key]->merge($value, $append);
+                $this[$key]->merge($value);
             }
         }
     }
 
-    public function mergeIfNotExists(array $configArray): void
+    /**
+     * {@inheritDoc}
+     *
+     * @param array<mixed> $other
+     */
+    public function mergeWhenAbsent(array $other): void
     {
-        foreach ($configArray as $key => $value) {
+        foreach ($other as $key => $value) {
             if (is_array($value) && isset($this[$key]) && $this[$key] instanceof self) {
-                $this[$key]->mergeIfNotExists($value);
+                $this[$key]->mergeWhenAbsent($value);
             } elseif (!isset($this[$key])) {
                 $this[$key] = $this->createItem($value);
             }
         }
     }
 
+    /**
+     * @return array<mixed>
+     */
     public function toArray(): array
     {
         $result = [];
@@ -221,7 +345,10 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
         return $result;
     }
 
-    public static function create(array $arr = []): Properties
+    /**
+     * @param array<mixed> $arr
+     */
+    public static function create(array $arr = []): self
     {
         $config = new self();
         foreach ($arr as $key => $value) {
@@ -235,19 +362,19 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
         return $config;
     }
 
-    public function replacePlaceholder(callable $predicate = null): void
+    public function replacePlaceholder(?callable $predicate = null): void
     {
         $this->replacePlaceholderRecursive($this, function (array $matches) {
             $name = $matches[1];
             if (!$this->has($name)) {
-                throw new InvalidArgumentException("Unknown config entry: '$name'");
+                throw new \InvalidArgumentException("Unknown config entry: '$name'");
             }
 
             return $this->get($name);
         }, $predicate);
     }
 
-    private function replacePlaceholderRecursive(Properties $properties, callable $replacer, callable $predicate = null, string $prefix = ''): void
+    private function replacePlaceholderRecursive(Config $properties, callable $replacer, ?callable $predicate = null, string $prefix = ''): void
     {
         $re = self::PLACEHOLDER_REGEXP;
         foreach ($properties as $key => $value) {
@@ -255,27 +382,24 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
                 if (null !== $predicate && !$predicate($prefix.'.'.$key)) {
                     continue;
                 }
+                $current = $value;
                 do {
                     try {
-                        $value = preg_replace_callback($re, $replacer, $value);
-                    } catch (InvalidArgumentException $e) {
-                        throw new InvalidArgumentException("Fail to replace placeholder $prefix.$key: ".$e->getMessage());
+                        $replaced = preg_replace_callback($re, $replacer, $current);
+                    } catch (\InvalidArgumentException $e) {
+                        throw new \InvalidArgumentException("Fail to replace placeholder $prefix.$key: ".$e->getMessage());
                     }
-                } while (preg_match(self::PLACEHOLDER_REGEXP, $value));
+                    if (null === $replaced) {
+                        break;
+                    }
+                    $current = $replaced;
+                } while (preg_match(self::PLACEHOLDER_REGEXP, $current));
 
-                $properties[$key] = $value;
+                $properties[$key] = $current;
             } elseif ($value instanceof self) {
                 $this->replacePlaceholderRecursive($value, $replacer, $predicate, ('' === $prefix ? '' : $prefix.'.').$key);
             }
         }
-    }
-
-    /**
-     * @deprecated use {@link create()}
-     */
-    public static function fromArray(array $arr): self
-    {
-        return self::create($arr);
     }
 
     private function createItem(mixed $value): mixed
@@ -283,15 +407,18 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
         return is_array($value) ? self::create($value) : $value;
     }
 
+    /**
+     * @param array<mixed> $value
+     */
     private function isIndexBasedArray(array $value): bool
     {
-        foreach (range(0, count($value) - 1) as $i) {
-            if (!array_key_exists($i, $value)) {
-                return false;
-            }
+        if (empty($value)) {
+            return true;
         }
 
-        return true;
+        // 优化：使用 array_values() 检查是否为索引数组
+        // 这比 O(n) 的循环检查快得多
+        return array_values($value) === $value;
     }
 
     public function appendTo(string $key, string $value): void
@@ -299,8 +426,10 @@ final class Properties extends ArrayIterator implements PropertyResolverInterfac
         $val = $this->getValue($key);
         if (null === $val) {
             $this->set($key, [$value]);
-        } else {
+        } elseif ($val instanceof self) {
             $val->append($value);
+        } else {
+            throw new \InvalidArgumentException("Cannot append to non-array config entry '{$key}'");
         }
     }
 }
